@@ -477,6 +477,11 @@ fn parse_attr_labels(attrs: &str) -> Vec<(String, usize, usize)> {
             }
             let label = if value.is_empty() {
                 name.to_string()
+            } else if value.trim().starts_with('{') {
+                // A braced value is a JS/JSX expression: its layout (e.g. a
+                // value spread over several lines) is not semantic (#23).
+                let value = value.trim().trim_matches('{').trim_matches('}');
+                format!("{}={}", name, collapse_layout_whitespace(value, true))
             } else {
                 let value = value.trim().trim_matches('"').trim_matches('\'')
                     .trim_matches('{').trim_matches('}');
@@ -546,8 +551,15 @@ fn balanced_interpolation_end(line: &str, opening: usize) -> Option<usize> {
                 continue;
             }
             if line[at + 1..].starts_with('/') {
-                // Line comment: the closing brace cannot be on this line.
-                return None;
+                // Line comment: the closing brace can only follow a line
+                // break (a multi-line expression joined across lines, #23).
+                match line[at..].find('\n') {
+                    Some(newline) => {
+                        skip_before_byte = at + newline;
+                        continue;
+                    }
+                    None => return None,
+                }
             }
             if let Some(end) = js_regex_literal_end(line, at) {
                 skip_before_byte = end;
@@ -569,6 +581,84 @@ fn balanced_interpolation_end(line: &str, opening: usize) -> Option<usize> {
     None
 }
 
+/// The layout-independent spelling of a braced JS/JSX expression (`js`) or of
+/// a raw-text CSS body: every whitespace run outside a string literal, comment
+/// or regex literal becomes one space, and the ends are trimmed, as HTML text
+/// is collapsed (#21). A run ending a JS line comment stays a line break, so
+/// code after the comment is not mistaken for comment text. Whitespace inside
+/// literals and comments is kept verbatim.
+fn collapse_layout_whitespace(source: &str, js: bool) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut line_comment = false;
+    let mut pending_space = false;
+    let mut pending_newline = false;
+    let mut skip_before_byte = 0_usize;
+    for (idx, ch) in source.char_indices() {
+        if idx < skip_before_byte {
+            continue;
+        }
+        if let Some(active) = quote {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        if line_comment {
+            if ch == '\n' {
+                line_comment = false;
+                out.truncate(out.trim_end().len());
+                pending_newline = true;
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if !out.is_empty() {
+            if pending_newline {
+                out.push('\n');
+            } else if pending_space {
+                out.push(' ');
+            }
+        }
+        pending_space = false;
+        pending_newline = false;
+        if ch == '/' && source[idx + 1..].starts_with('*') {
+            let end = source[idx + 2..].find("*/").map_or(source.len(), |e| idx + 2 + e + 2);
+            out.push_str(&source[idx..end]);
+            skip_before_byte = end;
+            continue;
+        }
+        if js && ch == '/' {
+            if source[idx + 1..].starts_with('/') {
+                line_comment = true;
+                out.push(ch);
+                continue;
+            }
+            if let Some(end) = js_regex_literal_end(source, idx) {
+                out.push_str(&source[idx..end]);
+                skip_before_byte = end;
+                continue;
+            }
+        }
+        if matches!(ch, '"' | '\'') || (js && ch == '`') {
+            quote = Some(ch);
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn extract_brace_labels(line: &str) -> Vec<(String, usize, usize)> {
     let mut labels = Vec::new();
     let mut cursor = 0;
@@ -580,12 +670,18 @@ fn extract_brace_labels(line: &str) -> Vec<(String, usize, usize)> {
         }
         if let Some(close) = balanced_interpolation_end(line, opening) {
             let raw_label = &line[opening + 1..close];
-            let label = raw_label.trim();
+            let expression = raw_label.trim();
             // Leading /* comments and /regex/ are valid JS expression evidence.
             // They must not be discarded as template-control closers.
-            if !label.is_empty() && !label.starts_with('#') {
+            if !expression.is_empty() && !expression.starts_with('#') {
+                // The span covers the original source expression; the label
+                // is its layout-independent spelling (#23).
                 let start = opening + 1 + raw_label.len() - raw_label.trim_start().len();
-                labels.push((label.to_string(), start, start + label.len()));
+                labels.push((
+                    collapse_layout_whitespace(expression, true),
+                    start,
+                    start + expression.len(),
+                ));
             }
             cursor = close + 1;
         } else {
@@ -771,14 +867,15 @@ fn next_html_open(rest: &str) -> Option<usize> {
 fn extract_template_children(content: &str, start_line: u32, id_prefix: &str) -> Vec<SemanticNode> {
     let mut children = Vec::new();
     let mut in_html_comment = false;
-    let mut raw_text_tag: Option<String> = None;
+    // The open <script>/<style> element whose raw-text body is being read.
+    let mut raw_text: Option<RawText> = None;
     // An opening tag whose `>` is on a later line (multi-line attributes).
     let mut pending_tag: Option<PendingTag> = None;
     // The last emitted text fact if it ran to the end of its line, so a run
     // continuing at the start of the next line collapses into it (#21).
     let mut open_text: Option<OpenText> = None;
     // Interpolations of a multi-line opening tag, emitted after its element.
-    let mut deferred_interpolations: Vec<(String, u32, usize, usize)> = Vec::new();
+    let mut deferred_interpolations: Vec<Interpolation> = Vec::new();
     for (line_idx, line) in content.lines().enumerate() {
         let absolute_line = start_line + line_idx as u32;
         let mut rest = line;
@@ -787,6 +884,10 @@ fn extract_template_children(content: &str, start_line: u32, id_prefix: &str) ->
         let mut interpolation_visible = line.as_bytes().to_vec();
         // Byte ranges of tag markup on this line (never static text).
         let mut markup_ranges: Vec<(usize, usize)> = Vec::new();
+        // Byte ranges of this line inside a multi-line opening tag. Their
+        // interpolations come from the joined tag source instead, so an
+        // expression spanning lines is one complete fact (#23).
+        let mut joined_tag_ranges: Vec<(usize, usize)> = Vec::new();
         if let Some(pending) = &mut pending_tag {
             // Close the tag on the joined source so quote/brace state carries
             // across lines; the `>` can only lie on this newly added line.
@@ -797,21 +898,24 @@ fn extract_template_children(content: &str, start_line: u32, id_prefix: &str) ->
             if let Some(close) = find_tag_close(&pending.text) {
                 let close_col = close - line_offset;
                 markup_ranges.push((0, close_col + 1));
+                joined_tag_ranges.push((0, close_col + 1));
                 rest = &line[close_col + 1..];
                 let mut pending = pending_tag.take().expect("pending tag");
                 deferred_interpolations.append(&mut pending.interpolations);
+                deferred_interpolations.extend(pending.tag_interpolations(close));
                 let at = |offset: usize| pending.position(offset);
                 let child_id = format!("{}.{}", id_prefix, children.len());
                 if let Some((element, raw_name)) = open_tag_element(
                     &child_id, &pending.text[..close], (pending.lines[0].1, pending.open_col), &at,
                 ) {
                     children.push(element);
-                    if raw_name.is_some() {
-                        raw_text_tag = raw_name;
+                    if let Some(tag) = raw_name {
+                        raw_text = Some(RawText::new(tag));
                     }
                 }
             } else {
                 markup_ranges.push((0, line.len()));
+                joined_tag_ranges.push((0, line.len()));
                 rest = "";
             }
         }
@@ -819,14 +923,18 @@ fn extract_template_children(content: &str, start_line: u32, id_prefix: &str) ->
             // The contents of <script>/<style> are not HTML markup. In
             // particular, a JS/CSS string containing "<!--" cannot open an
             // HTML comment that consumes subsequent semantic elements.
-            if let Some(tag) = &raw_text_tag {
+            // Their source is one raw-text fact, not template facts (#24).
+            if let Some(raw) = &mut raw_text {
                 let offset = line.len() - rest.len();
-                if let Some(close) = find_raw_text_close(rest, tag) {
+                if let Some(close) = find_raw_text_close(rest, &raw.tag) {
                     interpolation_visible[offset..offset + close].fill(b' ');
+                    raw.push(line, absolute_line, offset, offset + close);
+                    let child_id = format!("{}.{}", id_prefix, children.len());
+                    children.extend(raw_text.take().and_then(|raw| raw.into_node(&child_id)));
                     rest = &rest[close..];
-                    raw_text_tag = None;
                 } else {
                     interpolation_visible[offset..].fill(b' ');
+                    raw.push(line, absolute_line, offset, line.len());
                     break;
                 }
             }
@@ -872,8 +980,8 @@ fn extract_template_children(content: &str, start_line: u32, id_prefix: &str) ->
                     open_tag_element(&child_id, segment, (absolute_line, at(0).1 - 1), &at)
                 {
                     children.push(element);
-                    if raw_name.is_some() {
-                        raw_text_tag = raw_name;
+                    if let Some(tag) = raw_name {
+                        raw_text = Some(RawText::new(tag));
                     }
                 }
                 markup_ranges.push((open_abs, open_abs + 1 + close_idx + 1));
@@ -884,6 +992,7 @@ fn extract_template_children(content: &str, start_line: u32, id_prefix: &str) ->
                 // stays text.
                 if after_open.starts_with(|c: char| c.is_ascii_alphabetic()) {
                     markup_ranges.push((open_abs, line.len()));
+                    joined_tag_ranges.push((open_abs, line.len()));
                     pending_tag = Some(PendingTag {
                         text: after_open.to_string(),
                         lines: vec![(0, absolute_line)],
@@ -897,9 +1006,17 @@ fn extract_template_children(content: &str, start_line: u32, id_prefix: &str) ->
         }
         let visible = std::str::from_utf8(&interpolation_visible)
             .expect("masking complete UTF-8 source ranges preserves encoding");
-        let mut interpolations: Vec<(String, u32, usize, usize)> = extract_brace_labels(visible)
+        let mut scanned = visible.as_bytes().to_vec();
+        for &(start, end) in &joined_tag_ranges {
+            scanned[start..end].fill(b' ');
+        }
+        let scanned = std::str::from_utf8(&scanned)
+            .expect("blanking whole tag ranges preserves encoding");
+        let mut interpolations: Vec<Interpolation> = extract_brace_labels(scanned)
             .into_iter()
-            .map(|(label, start, end)| (label, absolute_line, start, end))
+            .map(|(label, start, end)| {
+                (label, (absolute_line, start as u32), (absolute_line, end as u32))
+            })
             .collect();
         if let Some(pending) = &mut pending_tag {
             // Emit them after the tag's element once it closes, in the same
@@ -909,12 +1026,9 @@ fn extract_template_children(content: &str, start_line: u32, id_prefix: &str) ->
         } else {
             interpolations.splice(0..0, deferred_interpolations.drain(..));
         }
-        for (label, line_no, start, end) in interpolations {
+        for interpolation in interpolations {
             let child_id = format!("{}.{}", id_prefix, children.len());
-            children.push(make_leaf(
-                &child_id, "interpolation", label, line_no,
-                start as u32, end as u32,
-            ));
+            children.push(interpolation_node(&child_id, interpolation));
         }
         let (runs, line_is_blank_text) = static_text_runs(line, visible, &markup_ranges);
         if runs.is_empty() && !line_is_blank_text {
@@ -943,13 +1057,72 @@ fn extract_template_children(content: &str, start_line: u32, id_prefix: &str) ->
     }
     // An opening tag left unterminated at end of input keeps its
     // interpolation facts (as before multi-line tags were tracked).
-    for (label, line_no, start, end) in pending_tag.map(|p| p.interpolations).unwrap_or_default() {
+    if let Some(mut pending) = pending_tag {
+        let tag_interpolations = pending.tag_interpolations(pending.text.len());
+        pending.interpolations.extend(tag_interpolations);
+        for interpolation in pending.interpolations {
+            let child_id = format!("{}.{}", id_prefix, children.len());
+            children.push(interpolation_node(&child_id, interpolation));
+        }
+    }
+    // A raw-text body left unterminated at end of input is still source.
+    if let Some(raw) = raw_text {
         let child_id = format!("{}.{}", id_prefix, children.len());
-        children.push(make_leaf(
-            &child_id, "interpolation", label, line_no, start as u32, end as u32,
-        ));
+        children.extend(raw.into_node(&child_id));
     }
     children
+}
+
+/// An interpolation fact: label, source start and end (line, byte column).
+type Interpolation = (String, (u32, u32), (u32, u32));
+
+fn interpolation_node(child_id: &str, (label, start, end): Interpolation) -> SemanticNode {
+    SemanticNodeBuilder::new(
+        child_id, "interpolation", label, start.0, start.1, end.0, end.1, "",
+    ).build()
+}
+
+/// The source body of an open native `<script>`/`<style>` element, gathered
+/// across lines until its closing tag (#24).
+struct RawText {
+    tag: String,
+    body: String,
+    /// Source (line, column) of the first and past the last non-blank byte.
+    start: Option<(u32, u32)>,
+    end: (u32, u32),
+    started: bool,
+}
+
+impl RawText {
+    fn new(tag: String) -> Self {
+        RawText { tag, body: String::new(), start: None, end: (0, 0), started: false }
+    }
+
+    /// Add `line[from..to]`, the part of a source line inside the body.
+    fn push(&mut self, line: &str, line_no: u32, from: usize, to: usize) {
+        let segment = &line[from..to];
+        if self.started {
+            self.body.push('\n');
+        }
+        self.started = true;
+        self.body.push_str(segment);
+        let trimmed = segment.trim();
+        if !trimmed.is_empty() {
+            let leading = segment.len() - segment.trim_start().len();
+            self.start.get_or_insert((line_no, (from + leading) as u32));
+            self.end = (line_no, (from + segment.trim_end().len()) as u32);
+        }
+    }
+
+    /// The `raw_text` fact: the body's layout-independent JS/CSS spelling,
+    /// spanning its non-blank source. An empty body has no fact.
+    fn into_node(self, child_id: &str) -> Option<SemanticNode> {
+        let start = self.start?;
+        let label = collapse_layout_whitespace(&self.body, self.tag == "script");
+        Some(SemanticNodeBuilder::new(
+            child_id, "raw_text", label, start.0, start.1, self.end.0, self.end.1, "",
+        ).build())
+    }
 }
 
 /// An opening tag whose closing `>` has not been seen yet: the source after
@@ -961,8 +1134,8 @@ struct PendingTag {
     /// Source column of `text[0]` on the first line.
     first_col: usize,
     open_col: u32,
-    /// Interpolations seen on lines while the tag was open.
-    interpolations: Vec<(String, u32, usize, usize)>,
+    /// Interpolations seen before the tag on its first line.
+    interpolations: Vec<Interpolation>,
 }
 
 impl PendingTag {
@@ -972,6 +1145,15 @@ impl PendingTag {
         let (start, line) = self.lines[idx];
         let base = if idx == 0 { self.first_col } else { 0 };
         (line, (base + offset - start) as u32)
+    }
+
+    /// Interpolations inside the tag source `text[..end]`, scanned on the
+    /// joined lines so an expression spanning lines is one fact (#23).
+    fn tag_interpolations(&self, end: usize) -> Vec<Interpolation> {
+        extract_brace_labels(&self.text[..end])
+            .into_iter()
+            .map(|(label, start, end)| (label, self.position(start), self.position(end)))
+            .collect()
     }
 }
 
@@ -2017,5 +2199,71 @@ mod tests {
         assert_eq!(text_facts("<p>Hello\n<br>\nworld</p>").len(), 2);
         // An unterminated multi-line tag keeps its interpolations.
         assert!(facts("<div\n a={value}\n").contains(&("interpolation".into(), "value".into())));
+    }
+
+    // Issue #24: the source of a native <style> (also inside <noscript>) or
+    // <script> element is one raw_text fact, so CSS/JS edits are semantic.
+    #[test]
+    fn raw_text_style_and_script_bodies_are_semantic_facts() {
+        for (old, new) in [
+            ("<noscript><style>div { color: red; }</style></noscript>\n",
+             "<noscript><style>divx { color: red; }</style></noscript>\n"),
+            ("<style>div { color: red; }</style>\n", "<style>div { color: blue; }</style>\n"),
+            ("<style>div { color: red; }</style>\n", "<style>divx { color: red; }</style>\n"),
+            ("<script>const a = 1;</script>\n", "<script>const a = 2;</script>\n"),
+        ] {
+            assert_ne!(facts(old), facts(new), "{old:?} -> {new:?}");
+            assert_ne!(tree_hash(old), tree_hash(new), "{old:?} -> {new:?}");
+        }
+        let src = "<noscript><style>div { color: red; }</style></noscript>\n";
+        let tree: serde_json::Value = serde_json::from_str(&process_impl(src, "a.astro")).unwrap();
+        let raw = nodes_of_type(&tree, "raw_text");
+        assert_eq!(raw.len(), 1);
+        assert_eq!(raw[0]["label"], "div { color: red; }");
+        let at = src.find("div {").unwrap();
+        assert_eq!(raw[0]["position"], span(0, at, at + "div { color: red; }".len()));
+        // A multi-line body is one fact spanning its non-blank source; its
+        // layout is not semantic, but string contents stay verbatim.
+        let multi = "<style>\n  div {\n    color: red;\n  }\n</style>\n<p id=\"after\"/>\n";
+        let tree: serde_json::Value = serde_json::from_str(&process_impl(multi, "a.astro")).unwrap();
+        let raw = nodes_of_type(&tree, "raw_text");
+        assert_eq!(raw.len(), 1);
+        assert_eq!(raw[0]["label"], "div { color: red; }");
+        assert_eq!(raw[0]["position"], serde_json::json!({
+            "start_line": 1, "start_col": 2, "end_line": 3, "end_col": 3}));
+        assert!(find_label(&tree, "id=after").is_some());
+        assert_eq!(facts(multi.split("<p").next().unwrap()), facts("<style>div { color: red; }</style>"));
+        assert_ne!(facts("<style>p:after { content: \"a  b\"; }</style>"),
+                   facts("<style>p:after { content: \"a b\"; }</style>"));
+        // Raw text is never static text, and an empty body has no fact.
+        assert!(text_facts(multi).is_empty());
+        assert!(facts("<style></style>").iter().all(|(t, _)| t != "raw_text"));
+    }
+
+    // Issue #23: a braced attribute value spread over several lines.
+    #[test]
+    fn multiline_braced_attribute_value_is_layout_independent() {
+        let single = "<div prop={items.map(x => <span title=\"kept\">{x}</span>)}>After</div>\n";
+        let multi = "<div prop={items.map(x =>\n   <span title=\"kept\">{x}</span>)}>After</div>\n";
+        assert_eq!(facts(multi), facts(single));
+        assert_eq!(tree_hash(multi), tree_hash(single));
+        let reindented = multi.replace("\n   <span", "\n        <span");
+        assert_eq!(facts(&reindented), facts(multi));
+        assert_eq!(tree_hash(&reindented), tree_hash(multi));
+        let edited = multi.replace("kept", "gone");
+        assert_ne!(facts(&edited), facts(multi));
+        assert_ne!(tree_hash(&edited), tree_hash(multi));
+        // The interpolation fact is the complete expression at its true start.
+        let tree: serde_json::Value = serde_json::from_str(&process_impl(multi, "a.astro")).unwrap();
+        let interpolations = nodes_of_type(&tree, "interpolation");
+        assert_eq!(interpolations.len(), 1, "{interpolations:?}");
+        assert_eq!(interpolations[0]["label"],
+                   "items.map(x => <span title=\"kept\">{x}</span>)");
+        assert_eq!(interpolations[0]["position"], serde_json::json!({
+            "start_line": 0, "start_col": 11, "end_line": 1, "end_col": 33}));
+        assert!(find_label(&tree, "prop=items.map(x => <span title=\"kept\">{x}</span>)").is_some());
+        // Whitespace inside string literals and after a line comment is kept.
+        assert_ne!(facts("<a t={\"a  b\"}/>"), facts("<a t={\"a b\"}/>"));
+        assert_ne!(facts("<a t={f(// c\n x)}/>"), facts("<a t={f(// c x)}/>"));
     }
 }
