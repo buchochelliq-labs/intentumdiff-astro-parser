@@ -1413,6 +1413,31 @@ export!(AstroParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        AstroParser::process(source.to_string(), "astro".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        AstroParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("Page.astro", "", "astro"),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "astro",
+        language_ids: ["astro"],
+        samples: [
+            &AstroParser::example("astro".to_string()).old,
+            &AstroParser::example("astro".to_string()).new,
+        ],
+        exported_grammar_id: AstroParser::grammar_id,
+        exported_language_ids: AstroParser::language_ids,
+    }
     use crate::exports::intentdiff::plugin::parser::Guest;
 
     #[test]
