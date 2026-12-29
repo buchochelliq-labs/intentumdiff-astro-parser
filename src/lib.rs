@@ -358,7 +358,12 @@ fn js_regex_literal_end(source: &str, slash: usize) -> Option<usize> {
     if prefix.ends_with("++") || prefix.ends_with("--") {
         return None;
     }
-    if !matches!(previous, Some('{' | '(' | '[' | '=' | ':' | ',' | '?' | '!' | '&' | '|' | '+' | '-' | '*' | '%' | '^' | '~')) {
+    // An expression can also begin with a regex, or have one after `=>` or a
+    // keyword: `/a  b/`, `x => /a  b/`, `return /a  b/`.
+    let word = prefix.rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))).next();
+    let after_keyword = matches!(word, Some("return" | "typeof" | "case" | "in" | "of" | "delete" | "void" | "throw" | "await" | "yield" | "else" | "do" | "instanceof"));
+    if !after_keyword && !prefix.ends_with("=>")
+        && !matches!(previous, None | Some('{' | '(' | '[' | '=' | ':' | ',' | ';' | '?' | '!' | '&' | '|' | '+' | '-' | '*' | '%' | '^' | '~')) {
         return None;
     }
     let mut escaped = false;
@@ -2301,6 +2306,7 @@ mod tests {
             ("const title = 'a';", "const  title = 'a';"),
             ("let n = new Date().getTime();", "let \t n = new  Date().getTime();"),
             ("var x = 1;", "var  x  =  1;"),
+            ("const x = a / b / c;", "const x = a  /  b  /  c;"),
             ("import { A } from './a';", "import  {  A  }  from './a';"),
         ] {
             let page = |line: &str| format!("---\n{line}\n---\n<p/>\n");
@@ -2313,7 +2319,9 @@ mod tests {
             "start_line": 1, "start_col": 9, "end_line": 1, "end_col": 14}));
         // Spaces in a text count, and so does having none.
         for (old, new) in [("const a = f('x y');", "const a = f('x  y');"), ("const a = `x y` + b;", "const a = `x  y` + b;"),
-            ("const a = new Date();", "const a = newDate();"), ("const a = 1;", "consta = 1;")] {
+            ("const a = new Date();", "const a = newDate();"),
+            ("const a = /x y/;", "const a = /x  y/;"), ("const a = (b) => /x y/.test(b);", "const a = (b) => /x  y/.test(b);"),
+            ("const a = () => { return /['\"]x y/ };", "const a = () => { return /['\"]x  y/ };"), ("const a = 1;", "consta = 1;")] {
             let page = |line: &str| format!("---\n{line}\n---\n<p/>\n");
             assert_ne!(facts(&page(old)), facts(&page(new)), "{new}");
         }
