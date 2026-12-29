@@ -191,9 +191,17 @@ fn normalize_statement(line: &str) -> String {
         .to_string()
 }
 
+/// What follows *word* and the white space after it, when *line* starts with that word. The
+/// amount of white space between two words of a statement does not matter.
+fn after_word<'a>(line: &'a str, word: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(word)?;
+    let next = rest.trim_start();
+    (next.len() < rest.len()).then_some(next)
+}
+
 fn declaration_name(line: &str) -> Option<&str> {
-    for keyword in ["const ", "let ", "var "] {
-        if let Some(rest) = line.strip_prefix(keyword) {
+    for keyword in ["const", "let", "var"] {
+        if let Some(rest) = after_word(line, keyword) {
             let name = rest
                 .split(|c: char| c.is_whitespace() || c == '=' || c == ':' || c == ';')
                 .next()
@@ -294,21 +302,15 @@ fn extract_frontmatter_children(
         // source byte columns, including any indentation.
         let indentation = raw_line.len() - raw_line.trim_start().len();
         let child_id = format!("{}.{}", id_prefix, children.len());
-        let node = if line.starts_with("import ") {
+        let node = if after_word(&line, "import").is_some() {
             Some(make_leaf(
-                &child_id, "import_statement", line.clone(), absolute_line,
+                &child_id, "import_statement", collapse_layout_whitespace(&line, true), absolute_line,
                 indentation as u32, (indentation + line.len()) as u32,
             ))
         } else {
             declaration_name(&line).map(|name| {
-                let keyword_bytes = if line.starts_with("const ") {
-                    "const ".len()
-                } else if line.starts_with("let ") {
-                    "let ".len()
-                } else {
-                    "var ".len()
-                };
-                let name_start = indentation + keyword_bytes;
+                // `line` begins with the keyword, and `name` is a slice of it.
+                let name_start = indentation + (name.as_ptr() as usize - line.as_ptr() as usize);
                 let mut decl = make_leaf(
                     &child_id, "variable_declaration", name.to_string(), absolute_line,
                     name_start as u32, (name_start + name.len()) as u32,
@@ -322,7 +324,7 @@ fn extract_frontmatter_children(
                         // label carries the decoded string value so that
                         // 'Ready' and "Ready" are the same semantic fact.
                         let value_label = canonical_js_string_literal(rhs)
-                            .unwrap_or_else(|| rhs.to_string());
+                            .unwrap_or_else(|| collapse_layout_whitespace(rhs, true));
                         decl.children = vec![make_leaf(
                             &format!("{child_id}.0"), "declaration_value", value_label,
                             absolute_line, rhs_start as u32,
@@ -356,7 +358,12 @@ fn js_regex_literal_end(source: &str, slash: usize) -> Option<usize> {
     if prefix.ends_with("++") || prefix.ends_with("--") {
         return None;
     }
-    if !matches!(previous, Some('{' | '(' | '[' | '=' | ':' | ',' | '?' | '!' | '&' | '|' | '+' | '-' | '*' | '%' | '^' | '~')) {
+    // An expression can also begin with a regex, or have one after `=>` or a
+    // keyword: `/a  b/`, `x => /a  b/`, `return /a  b/`.
+    let word = prefix.rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))).next();
+    let after_keyword = matches!(word, Some("return" | "typeof" | "case" | "in" | "of" | "delete" | "void" | "throw" | "await" | "yield" | "else" | "do" | "instanceof"));
+    if !after_keyword && !prefix.ends_with("=>")
+        && !matches!(previous, None | Some('{' | '(' | '[' | '=' | ':' | ',' | ';' | '?' | '!' | '&' | '|' | '+' | '-' | '*' | '%' | '^' | '~')) {
         return None;
     }
     let mut escaped = false;
@@ -2290,5 +2297,33 @@ mod tests {
         // Whitespace inside string literals and after a line comment is kept.
         assert_ne!(facts("<a t={\"a  b\"}/>"), facts("<a t={\"a b\"}/>"));
         assert_ne!(facts("<a t={f(// c\n x)}/>"), facts("<a t={f(// c x)}/>"));
+    }
+
+    // More than one space after a keyword hid the statement: "Delete variable_declaration('title')".
+    #[test]
+    fn the_amount_of_space_between_words_of_a_statement_does_not_matter() {
+        for (old, new) in [
+            ("const title = 'a';", "const  title = 'a';"),
+            ("let n = new Date().getTime();", "let \t n = new  Date().getTime();"),
+            ("var x = 1;", "var  x  =  1;"),
+            ("const x = a / b / c;", "const x = a  /  b  /  c;"),
+            ("import { A } from './a';", "import  {  A  }  from './a';"),
+        ] {
+            let page = |line: &str| format!("---\n{line}\n---\n<p/>\n");
+            assert_eq!(facts(&page(old)), facts(&page(new)), "{new}");
+        }
+        let tree: serde_json::Value = serde_json::from_str(&process_impl("---\n  const  title = 1;\n---\n", "a.astro")).unwrap();
+        let declaration = &nodes_of_type(&tree, "variable_declaration")[0];
+        assert_eq!(declaration["label"], "title");
+        assert_eq!(declaration["position"], serde_json::json!({
+            "start_line": 1, "start_col": 9, "end_line": 1, "end_col": 14}));
+        // Spaces in a text count, and so does having none.
+        for (old, new) in [("const a = f('x y');", "const a = f('x  y');"), ("const a = `x y` + b;", "const a = `x  y` + b;"),
+            ("const a = new Date();", "const a = newDate();"),
+            ("const a = /x y/;", "const a = /x  y/;"), ("const a = (b) => /x y/.test(b);", "const a = (b) => /x  y/.test(b);"),
+            ("const a = () => { return /['\"]x y/ };", "const a = () => { return /['\"]x  y/ };"), ("const a = 1;", "consta = 1;")] {
+            let page = |line: &str| format!("---\n{line}\n---\n<p/>\n");
+            assert_ne!(facts(&page(old)), facts(&page(new)), "{new}");
+        }
     }
 }
